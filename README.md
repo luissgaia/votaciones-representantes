@@ -81,14 +81,14 @@ por `id` de grupo.
 
 ```mermaid
 flowchart LR
-    F[React · :5174] -->|GET /api/grupos, /api/resultados/vivo| B[Flask · :5001]
-    B -->|INSERT corte + votos| R[(RDS local<br/>PostgreSQL :55432)]
-    R -->|SUM(votos) por grupo| B
-    B -->|put_item solo totales| D[(DynamoDB Local<br/>VotacionesTotales :8001)]
-    F -->|POST /api/cortes| B
-    B -->|difunde snapshot| H((Hub WebSocket /ws))
-    H -->|push snapshot| F
-    F -->|GET /api/config/canal-en-vivo| B
+    F["React Vite :5174"] -->|"GET /api/grupos, /api/resultados/vivo"| B["Flask :5001"]
+    B -->|"INSERT corte + votos"| R["RDS local - PostgreSQL :55432"]
+    R -->|"SUM(votos) por grupo"| B
+    B -->|"put_item solo totales"| D["DynamoDB Local - VotacionesTotales :8001"]
+    F -->|"POST /api/cortes"| B
+    B -->|"difunde snapshot"| H["Hub WebSocket /ws"]
+    H -->|"push snapshot"| F
+    F -->|"GET /api/config/canal-en-vivo"| B
 ```
 
 1. El representante captura los votos del corte en el formulario y envía
