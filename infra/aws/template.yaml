@@ -1,0 +1,357 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Recursos de prueba de votaciones de representantes estudiantiles:
+  RDS PostgreSQL, tabla DynamoDB de totales, tabla DynamoDB de conexiones y
+  API Gateway WebSocket con Lambda para $connect/$disconnect.
+
+Parameters:
+  CreateRds:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Si es 'true', crea el RDS PostgreSQL de prueba (db.t4g.micro público
+      restringido a AllowedCidr). Por defecto 'false' para no dejar costos
+      de RDS encendidos.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC por defecto donde se crea el RDS de prueba.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subredes (al menos dos AZ) para el DBSubnetGroup de RDS.
+  AllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: CIDR permitido para entrar al puerto 5432 de RDS.
+  DbInstanceIdentifier:
+    Type: String
+    Default: votaciones-representantes-test-db
+  DbName:
+    Type: String
+    Default: elecciones_estudiantiles
+  DbUsername:
+    Type: String
+    Default: elecciones
+  DbPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 128
+  IdEleccion:
+    Type: String
+    Default: representantes-estudiantiles
+  TotalesTableName:
+    Type: String
+    Default: VotacionesTotalesTest
+  ConexionesTableName:
+    Type: String
+    Default: VotacionesConexionesTest
+  WsFunctionName:
+    Type: String
+    Default: votaciones-representantes-ws-test
+  WsApiName:
+    Type: String
+    Default: votaciones-representantes-ws-test
+
+Conditions:
+  CrearRds: !Equals [!Ref CreateRds, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # RDS PostgreSQL (pruebas, opcional con CreateRds=true)
+  # ---------------------------------------------------------------------------
+  RdsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CrearRds
+    Properties:
+      GroupDescription: Acceso de prueba a PostgreSQL para votaciones representantes
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: !Ref AllowedCidr
+      Tags:
+        - Key: Proyecto
+          Value: votaciones-representantes
+        - Key: Ambiente
+          Value: testing
+
+  RdsSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Condition: CrearRds
+    Properties:
+      DBSubnetGroupDescription: Subredes para el RDS de prueba de votaciones
+      SubnetIds: !Ref SubnetIds
+      Tags:
+        - Key: Proyecto
+          Value: votaciones-representantes
+        - Key: Ambiente
+          Value: testing
+
+  RdsInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: CrearRds
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Ref DbInstanceIdentifier
+      Engine: postgres
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: '20'
+      StorageType: gp2
+      DBName: !Ref DbName
+      MasterUsername: !Ref DbUsername
+      MasterUserPassword: !Ref DbPassword
+      DBSubnetGroupName: !Ref RdsSubnetGroup
+      VPCSecurityGroups:
+        - !Ref RdsSecurityGroup
+      PubliclyAccessible: true
+      MultiAZ: false
+      BackupRetentionPeriod: 0
+      DeletionProtection: false
+      AutoMinorVersionUpgrade: false
+      CopyTagsToSnapshot: false
+      Tags:
+        - Key: Proyecto
+          Value: votaciones-representantes
+        - Key: Ambiente
+          Value: testing
+
+  # ---------------------------------------------------------------------------
+  # DynamoDB: totales (un solo elemento por elección) y conexiones WebSocket
+  # ---------------------------------------------------------------------------
+  TotalesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Ref TotalesTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: idEleccion
+          AttributeType: S
+      KeySchema:
+        - AttributeName: idEleccion
+          KeyType: HASH
+      Tags:
+        - Key: Proyecto
+          Value: votaciones-representantes
+        - Key: Ambiente
+          Value: testing
+
+  ConexionesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Ref ConexionesTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: idEleccion
+          AttributeType: S
+        - AttributeName: connectionId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: idEleccion
+          KeyType: HASH
+        - AttributeName: connectionId
+          KeyType: RANGE
+      Tags:
+        - Key: Proyecto
+          Value: votaciones-representantes
+        - Key: Ambiente
+          Value: testing
+
+  # ---------------------------------------------------------------------------
+  # Lambda para $connect / $disconnect / $default del WebSocket
+  # ---------------------------------------------------------------------------
+  WsFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${WsFunctionName}-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: conexiones-dynamodb
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                Resource: !GetAtt ConexionesTable.Arn
+
+  WsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref WsFunctionName
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt WsFunctionRole.Arn
+      Timeout: 5
+      Environment:
+        Variables:
+          CONNECTIONS_TABLE: !Ref ConexionesTable
+          ID_ELECCION: !Ref IdEleccion
+      Code:
+        ZipFile: |
+          import os
+          from datetime import datetime, timezone
+
+          import boto3
+
+          dynamodb = boto3.resource("dynamodb")
+          tabla = dynamodb.Table(os.environ["CONNECTIONS_TABLE"])
+          ID_ELECCION = os.environ["ID_ELECCION"]
+
+
+          def handler(event, context):
+              contexto = event.get("requestContext") or {}
+              ruta = contexto.get("routeKey")
+              conexion = contexto.get("connectionId")
+
+              if ruta == "$connect":
+                  parametros = event.get("queryStringParameters") or {}
+                  solicitada = parametros.get("idEleccion") or ID_ELECCION
+                  if solicitada != ID_ELECCION:
+                      return {"statusCode": 400, "body": "idEleccion no valida"}
+                  tabla.put_item(
+                      Item={
+                          "idEleccion": ID_ELECCION,
+                          "connectionId": conexion,
+                          "conectadoEn": datetime.now(timezone.utc).isoformat(),
+                      }
+                  )
+                  return {"statusCode": 200, "body": "Conectado"}
+
+              if ruta == "$disconnect":
+                  tabla.delete_item(
+                      Key={"idEleccion": ID_ELECCION, "connectionId": conexion}
+                  )
+                  return {"statusCode": 200, "body": "Desconectado"}
+
+              return {"statusCode": 200, "body": "ok"}
+      Tags:
+        - Key: Proyecto
+          Value: votaciones-representantes
+        - Key: Ambiente
+          Value: testing
+
+  # ---------------------------------------------------------------------------
+  # API Gateway WebSocket
+  # ---------------------------------------------------------------------------
+  WsApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Ref WsApiName
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: "$request.body.action"
+      Tags:
+        Proyecto: votaciones-representantes
+        Ambiente: testing
+
+  WsIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref WsApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt WsFunction.Arn
+      TimeoutInMillis: 5000
+
+  WsConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WsApi
+      RouteKey: "$connect"
+      AuthorizationType: NONE
+      Target: !Sub 'integrations/${WsIntegration}'
+
+  WsDisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WsApi
+      RouteKey: "$disconnect"
+      AuthorizationType: NONE
+      Target: !Sub 'integrations/${WsIntegration}'
+
+  WsDefaultRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WsApi
+      RouteKey: "$default"
+      AuthorizationType: NONE
+      Target: !Sub 'integrations/${WsIntegration}'
+
+  WsDeployment:
+    Type: AWS::ApiGatewayV2::Deployment
+    DependsOn:
+      - WsConnectRoute
+      - WsDisconnectRoute
+      - WsDefaultRoute
+    Properties:
+      ApiId: !Ref WsApi
+      Description: Despliegue inicial del canal en vivo de prueba
+
+  WsStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref WsApi
+      StageName: test
+      DeploymentId: !Ref WsDeployment
+      AutoDeploy: true
+
+  WsFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref WsFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WsApi}/*'
+
+Outputs:
+  CreateRds:
+    Description: Indica si el RDS de prueba está habilitado en el stack
+    Value: !Ref CreateRds
+  RdsEndpoint:
+    Condition: CrearRds
+    Description: Endpoint del RDS de prueba
+    Value: !GetAtt RdsInstance.Endpoint.Address
+  RdsPort:
+    Condition: CrearRds
+    Description: Puerto del RDS de prueba
+    Value: !GetAtt RdsInstance.Endpoint.Port
+  RdsDatabase:
+    Condition: CrearRds
+    Description: Base de datos inicial
+    Value: !Ref DbName
+  RdsUsername:
+    Condition: CrearRds
+    Description: Usuario maestro
+    Value: !Ref DbUsername
+  TotalesTableName:
+    Description: Tabla DynamoDB de totales
+    Value: !Ref TotalesTable
+  ConexionesTableName:
+    Description: Tabla DynamoDB de conexiones WebSocket
+    Value: !Ref ConexionesTable
+  WebSocketApiId:
+    Value: !Ref WsApi
+  WebSocketUrl:
+    Description: URL WSS pública de la etapa test
+    Value: !Sub 'wss://${WsApi}.execute-api.${AWS::Region}.amazonaws.com/test'
+  WebSocketManagementEndpoint:
+    Description: Endpoint HTTPS de Api Gateway Management API
+    Value: !Sub 'https://${WsApi}.execute-api.${AWS::Region}.amazonaws.com/test'
+  WsFunctionName:
+    Value: !Ref WsFunction
